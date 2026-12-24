@@ -16,7 +16,11 @@
  */
 package org.apache.lucene.index;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
+import org.apache.lucene.store.ByteBuffersDataOutput;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.ByteBlockPool;
@@ -61,6 +65,79 @@ public class TestByteSliceReader extends LuceneTestCase {
     for (byte expected : RANDOM_DATA) {
       assertEquals(expected, sliceReader.readByte());
     }
+  }
+
+  /**
+   * Write vInts and single bytes to interleaved slice chains that span several blocks, then read
+   * them back with a mix of {@link ByteSliceReader#readVInt()} and {@link
+   * ByteSliceReader#readByte()}, so that vInts are decoded both within a slice and across slice
+   * boundaries.
+   */
+  public void testReadVIntInterleavedStreams() throws IOException {
+    ByteBlockPool pool = new ByteBlockPool(new ByteBlockPool.DirectAllocator());
+    pool.nextBuffer();
+    ByteSlicePool slicePool = new ByteSlicePool(pool);
+
+    int numStreams = TestUtil.nextInt(random(), 1, 20);
+    int[] starts = new int[numStreams];
+    int[] ends = new int[numStreams];
+    List<List<long[]>> ops = new ArrayList<>(); // {isVInt ? 1 : 0, value}
+    for (int s = 0; s < numStreams; s++) {
+      starts[s] = slicePool.newSlice(ByteSlicePool.FIRST_LEVEL_SIZE) + pool.byteOffset;
+      ends[s] = starts[s];
+      ops.add(new ArrayList<>());
+    }
+
+    ByteBuffersDataOutput scratch = new ByteBuffersDataOutput();
+    int numOps = atLeast(20_000);
+    for (int op = 0; op < numOps; op++) {
+      int s = random().nextInt(numStreams);
+      scratch.reset();
+      if (random().nextInt(4) != 0) {
+        int value =
+            switch (random().nextInt(4)) {
+              case 0 -> random().nextInt(1 << 7);
+              case 1 -> random().nextInt(1 << 14);
+              case 2 -> random().nextInt(1 << 28);
+              default -> random().nextInt(); // includes negatives, which take 5 bytes
+            };
+        scratch.writeVInt(value);
+        ops.get(s).add(new long[] {1, value});
+      } else {
+        byte b = (byte) random().nextInt();
+        scratch.writeByte(b);
+        ops.get(s).add(new long[] {0, b});
+      }
+      for (byte b : scratch.toArrayCopy()) {
+        ends[s] = writeByte(pool, slicePool, ends[s], b);
+      }
+    }
+
+    ByteSliceReader reader = new ByteSliceReader();
+    for (int s = 0; s < numStreams; s++) {
+      reader.init(pool, starts[s], ends[s]);
+      for (long[] op : ops.get(s)) {
+        if (op[0] == 1) {
+          assertEquals((int) op[1], reader.readVInt());
+        } else {
+          assertEquals((byte) op[1], reader.readByte());
+        }
+      }
+      assertTrue(reader.eof());
+    }
+  }
+
+  /** Write a byte at the given pool address, allocating a new slice if needed. */
+  private static int writeByte(ByteBlockPool pool, ByteSlicePool slicePool, int address, byte b) {
+    byte[] buffer = pool.getBuffer(address >> ByteBlockPool.BYTE_BLOCK_SHIFT);
+    int offset = address & ByteBlockPool.BYTE_BLOCK_MASK;
+    if ((buffer[offset] & 16) != 0) {
+      offset = slicePool.allocSlice(buffer, offset);
+      buffer = pool.buffer;
+      address = offset + pool.byteOffset;
+    }
+    buffer[offset] = b;
+    return address + 1;
   }
 
   public void testSkipBytes() {

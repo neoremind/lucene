@@ -74,6 +74,27 @@ final class ByteSliceReader extends DataInput {
     return buffer[upto++];
   }
 
+  @Override
+  public int readVInt() throws IOException {
+    if (limit - upto >= 5) {
+      // Fast path: a vInt is at most 5 bytes, so it is fully contained in the current slice and we
+      // can decode it without checking for the end of the slice on every byte.
+      final byte[] buffer = this.buffer;
+      int upto = this.upto;
+      int i = 0;
+      for (int shift = 0; shift < 32; shift += 7) {
+        final byte b = buffer[upto++];
+        i |= (b & 0x7F) << shift;
+        if ((b & 0x80) == 0) {
+          break;
+        }
+      }
+      this.upto = upto;
+      return i;
+    }
+    return super.readVInt();
+  }
+
   public long writeTo(DataOutput out) throws IOException {
     long size = 0;
     while (true) {
